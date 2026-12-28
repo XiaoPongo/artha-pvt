@@ -1,0 +1,17 @@
+/** The sandbox's tooling directory and local-only artifacts never belong in the repo. */
+skills/
+upload/
+node_modules/
+.next/
+out/
+dist/
+.env
+.env.*
+*.tsbuildinfo
+playwright-report/
+test-results/
+.model-cache/
+benchmark-results/raw/
+# Worker bundles and the local ONNX runtime are rebuilt from source on every dev/build.
+public/workers/
+public/ort/

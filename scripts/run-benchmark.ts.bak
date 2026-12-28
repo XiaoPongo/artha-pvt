@@ -1,0 +1,271 @@
+/**
+ * Model Lab benchmark runner (Node).
+ *
+ * Runs the candidate models with Transformers.js (ONNX Runtime, CPU) against
+ * the shared labelled dataset and writes measured results as JSON. Nothing is
+ * simulated: every latency, token count and accuracy figure comes from an
+ * actual generation on the machine that ran the script.
+ *
+ *   npx tsx scripts/run-benchmark.ts --rules
+ *   npx tsx scripts/run-benchmark.ts --model=smol
+ *   npx tsx scripts/run-benchmark.ts --model=qwen --dtype=q4f16 --threads=2
+ */
+import { mkdirSync, writeFileSync, appendFileSync, existsSync, statSync, readdirSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import os from "node:os";
+
+const here = dirname(fileURLToPath(import.meta.url));
+process.env.HF_HUB_CACHE ??= join(here, "..", ".model-cache");
+
+import { BENCHMARK_ACCOUNTS, BENCHMARK_ROWS, BENCHMARK_TODAY } from "../src/lib/ai/benchmark/dataset";
+import { aggregate, aggregateByGroup, scoreRow } from "../src/lib/ai/benchmark/scoring";
+import { parseWithRules } from "../src/lib/transactions/interpreter/rules";
+import { buildExtractionMessages, fromLlmOutput, mergeExtractions, parseLlmExtraction } from "../src/lib/ai/extraction/llm";
+import { fromDateKey } from "../src/lib/utils/date";
+
+type ModelKey = "qwen" | "smol" | "gemma";
+
+const MODELS: Record<ModelKey, { repo: string; label: string; params: string; noThink: boolean }> = {
+  qwen: { repo: "onnx-community/Qwen3-0.6B-ONNX", label: "Qwen3-0.6B", params: "0.6B", noThink: true },
+  smol: { repo: "HuggingFaceTB/SmolLM2-360M-Instruct", label: "SmolLM2-360M-Instruct", params: "360M", noThink: false },
+  gemma: { repo: "onnx-community/gemma-3-1b-it-ONNX", label: "Gemma 3 1B", params: "1B", noThink: false }
+};
+
+const args = Object.fromEntries(
+  process.argv.slice(2).map((a) => {
+    const [k, v] = a.replace(/^--/, "").split("=");
+    return [k!, v ?? "true"];
+  })
+);
+const modelKey = args.model as ModelKey | undefined;
+const dtype = (args.dtype as string) ?? "q4f16";
+const threads = Number(args.threads ?? 2);
+const maxNew = Number(args.maxNew ?? 110);
+const limit = args.limit ? Number(args.limit) : BENCHMARK_ROWS.length;
+const stride = args.stride ? Number(args.stride) : 1;
+
+const outDir = join(here, "..", "benchmark-results", "raw");
+mkdirSync(outDir, { recursive: true });
+
+const hardware = `${os.cpus()[0]?.model ?? "unknown"} x${os.cpus().length}, ${Math.round(os.totalmem() / 1048576)} MB RAM`;
+
+function dirSize(path: string): number {
+  if (!existsSync(path)) return 0;
+  let total = 0;
+  for (const entry of readdirSync(path, { withFileTypes: true })) {
+    const p = join(path, entry.name);
+    total += entry.isDirectory() ? dirSize(p) : statSync(p).size;
+  }
+  return total;
+}
+
+function pickRows() {
+  const rows = stride > 1 ? BENCHMARK_ROWS.filter((_, i) => i % stride === 0) : BENCHMARK_ROWS.slice();
+  return rows.slice(0, limit);
+}
+
+const pct = (v: number | null): string => (v === null ? "n/a" : `${Math.round(v * 100)}%`);
+
+interface RunMeta {
+  model: string;
+  params: string;
+  runtime: string;
+  device: string;
+  dtype: string;
+  threads: number;
+  hardware: string;
+  node: string;
+  startedAt: string;
+  finishedAt: string;
+  datasetSize: number;
+  rowsRun: number;
+  rowsSampled: boolean;
+  maxNewTokens: number;
+  coldStartMs: number | null;
+  warmupMs: number | null;
+  timeToFirstTokenMs: number | null;
+  rssAfterLoadMb: number | null;
+  peakRssMb: number | null;
+  modelBytesOnDisk: number | null;
+  limitations: string[];
+}
+
+/* ----------------------------- rules baseline ----------------------------- */
+if (args.rules) {
+  const startedAt = new Date().toISOString();
+  const scores = pickRows().map((row) => {
+    const t = performance.now();
+    const extraction = parseWithRules(row.input, { today: BENCHMARK_TODAY, accounts: [] });
+    return scoreRow(row, extraction, true, { latencyMs: Math.round((performance.now() - t) * 1000) / 1000 });
+  });
+  const meta: RunMeta = {
+    model: "Deterministic rules",
+    params: "n/a",
+    runtime: "src/lib/transactions/interpreter/rules.ts",
+    device: "cpu",
+    dtype: "n/a",
+    threads: 0,
+    hardware,
+    node: process.version,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    datasetSize: BENCHMARK_ROWS.length,
+    rowsRun: scores.length,
+    rowsSampled: false,
+    maxNewTokens: 0,
+    coldStartMs: 0,
+    warmupMs: 0,
+    timeToFirstTokenMs: null,
+    rssAfterLoadMb: null,
+    peakRssMb: Math.round(process.memoryUsage().rss / 1048576),
+    modelBytesOnDisk: 0,
+    limitations: ["Rules are a no-AI baseline; they never download or run a model."]
+  };
+  const file = join(outDir, "rules.json");
+  writeFileSync(file, JSON.stringify({ meta, aggregate: aggregate(scores), byGroup: aggregateByGroup(scores), scores }, null, 2));
+  console.log(`Wrote ${file}`);
+  console.log(JSON.stringify(aggregate(scores), null, 2));
+  process.exit(0);
+}
+
+if (!modelKey || !MODELS[modelKey]) {
+  console.error("Usage: --model=qwen|smol|gemma [--dtype=q4f16] [--threads=2] [--limit=N] [--stride=N] [--maxNew=110] | --rules");
+  process.exit(1);
+}
+
+const model = MODELS[modelKey];
+const weekday = fromDateKey(BENCHMARK_TODAY).toLocaleDateString("en-IN", { weekday: "long" });
+const rows = pickRows();
+const outFile = join(outDir, `${modelKey}-${dtype}.json`);
+const jsonlFile = outFile.replace(/\.json$/, ".jsonl");
+
+console.log(`[${model.label}] dtype=${dtype} threads=${threads} rows=${rows.length} maxNew=${maxNew}`);
+console.log(`[${model.label}] hardware: ${hardware}`);
+
+const require = createRequire(import.meta.url);
+const transformers = (await import("@huggingface/transformers")) as any;
+const env = transformers.env as Record<string, any>;
+env.backends.onnx.wasm.proxy = false;
+if (threads > 0) env.backends.onnx.wasm.numThreads = threads;
+env.backends.onnx.wasm.debug = false;
+
+let peakRss = 0;
+const sampleRss = () => {
+  peakRss = Math.max(peakRss, process.memoryUsage().rss);
+};
+
+const t0 = performance.now();
+const generator = await transformers.pipeline("text-generation", model.repo, { dtype, device: "cpu" });
+sampleRss();
+const rssAfterLoad = process.memoryUsage().rss;
+const coldStartMs = Math.round(performance.now() - t0);
+console.log(`[${model.label}] loaded in ${coldStartMs} ms, RSS ${Math.round(rssAfterLoad / 1048576)} MB`);
+
+const tokenizer = generator.tokenizer;
+const messagesFor = (text: string) => buildExtractionMessages(text, { today: BENCHMARK_TODAY, weekday, accounts: BENCHMARK_ACCOUNTS, noThink: model.noThink });
+
+interface Generation {
+  text: string;
+  tokens: number;
+  ttftMs: number | null;
+}
+
+async function generate(messages: unknown[]): Promise<Generation> {
+  let first: number | null = null;
+  let count = 0;
+  const started = performance.now();
+  let out: any;
+  try {
+    const streamer = new transformers.TextStreamer(tokenizer, {
+      skip_prompt: true,
+      skip_special_tokens: true,
+      callback_function: () => {
+        if (first === null) first = performance.now() - started;
+        count += 1;
+      }
+    });
+    out = await generator(messages, { max_new_tokens: maxNew, do_sample: false, temperature: 1.0, return_full_text: false, streamer });
+  } catch (err) {
+    // Older runtimes may not accept a streamer; fall back to a plain call.
+    out = await generator(messages, { max_new_tokens: maxNew, do_sample: false, temperature: 1.0, return_full_text: false });
+  }
+  const text: string = Array.isArray(out) ? out[0]?.generated_text ?? "" : out?.generated_text ?? "";
+  const visible = typeof text === "string" ? text : JSON.stringify(text);
+  const tokens = count > 0 ? count : Number(tokenizer(visible.replace(/<think>[\s\S]*?<\/think>/gi, "")).input_ids.dims[0] ?? 0);
+  return { text: visible, tokens, ttftMs: first === null ? null : Math.round(first) };
+}
+
+// Warm-up: the first inference compiles kernels and allocates caches.
+const warmStarted = performance.now();
+const warm = await generate(messagesFor("Spent 120 on a bus ticket."));
+const warmupMs = Math.round(performance.now() - warmStarted);
+console.log(`[${model.label}] warm-up ${warmupMs} ms, ${warm.tokens} tokens, ttft ${warm.ttftMs} ms`);
+
+const scores = [] as Array<ReturnType<typeof scoreRow>>;
+const extractions: Array<ReturnType<typeof fromLlmOutput> | null> = [];
+const startedAt = new Date().toISOString();
+appendFileSync(jsonlFile, JSON.stringify({ type: "start", model: model.label, dtype, rows: rows.length, startedAt }) + "\n");
+
+for (const row of rows) {
+  const t = performance.now();
+  let gen: Generation;
+  try {
+    gen = await generate(messagesFor(row.input));
+  } catch (err) {
+    gen = { text: `ERROR: ${(err as Error).message}`, tokens: 0, ttftMs: null };
+  }
+  const latencyMs = Math.round(performance.now() - t);
+  sampleRss();
+  const parsed = parseLlmExtraction(gen.text);
+  const extraction = parsed ? fromLlmOutput(parsed, { today: BENCHMARK_TODAY }) : null;
+  extractions.push(extraction);
+  scores.push(scoreRow(row, extraction, !!parsed, { latencyMs, outputTokens: gen.tokens, raw: gen.text.length > 500 ? gen.text.slice(0, 500) : gen.text }));
+  appendFileSync(jsonlFile, JSON.stringify({ id: row.id, latencyMs, valid: !!parsed, tokens: gen.tokens, text: gen.text.slice(0, 240) }) + "\n");
+  if (scores.length % 10 === 0 || scores.length === rows.length) {
+    const agg = aggregate(scores);
+    console.log(
+      `[${model.label}] ${scores.length}/${rows.length} valid=${pct(agg.jsonValidity)} type=${pct(agg.typeAccuracy)} amount=${pct(agg.amountAccuracy)} category=${pct(agg.categoryAccuracy)} date=${pct(agg.dateAccuracy)} exact=${pct(agg.exactRecordRate)} p50=${agg.latencyMs?.p50}ms tps=${agg.tokensPerSecond}`
+    );
+    writeFileSync(outFile, JSON.stringify({ partial: true, done: scores.length, of: rows.length, aggregate: agg }, null, 2));
+  }
+}
+
+// Hybrid: deterministic parser plus the model, with deterministic facts winning.
+const hybridScores = rows.map((row, i) => {
+  const rules = parseWithRules(row.input, { today: BENCHMARK_TODAY, accounts: [] });
+  return scoreRow(row, mergeExtractions(rules, extractions[i] ?? null), true);
+});
+
+const meta: RunMeta = {
+  model: model.label,
+  params: model.params,
+  runtime: `@huggingface/transformers ${require("@huggingface/transformers/package.json").version}`,
+  device: "cpu",
+  dtype,
+  threads,
+  hardware,
+  node: process.version,
+  startedAt,
+  finishedAt: new Date().toISOString(),
+  datasetSize: BENCHMARK_ROWS.length,
+  rowsRun: rows.length,
+  rowsSampled: rows.length < BENCHMARK_ROWS.length,
+  maxNewTokens: maxNew,
+  coldStartMs,
+  warmupMs,
+  timeToFirstTokenMs: warm.ttftMs,
+  rssAfterLoadMb: Math.round(rssAfterLoad / 1048576),
+  peakRssMb: Math.round(peakRss / 1048576),
+  modelBytesOnDisk: dirSize(join(process.env.HF_HUB_CACHE!, "models--" + model.repo.replace(/\//g, "--"))),
+  limitations: [
+    "Measured on a shared Linux CPU sandbox with ONNX Runtime; this is not a phone and not WebGPU.",
+    "Latency, tokens/second and memory reflect this host and the thread count shown; they are indicative, not device-specific.",
+    `Model context: few-shot extraction prompt with at most ${maxNew} new tokens, greedy decoding.`
+  ]
+};
+writeFileSync(outFile, JSON.stringify({ meta, aggregate: aggregate(scores), byGroup: aggregateByGroup(scores), hybridAggregate: aggregate(hybridScores), hybridByGroup: aggregateByGroup(hybridScores), scores }, null, 2));
+console.log(`\nWrote ${outFile}`);
+console.log(JSON.stringify({ model: aggregate(scores), hybrid: aggregate(hybridScores) }, null, 2));
+process.exit(0);
